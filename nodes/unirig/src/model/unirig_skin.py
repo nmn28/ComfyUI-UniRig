@@ -145,6 +145,9 @@ class FrequencyPositionalEmbedding(nn.Module):
         else:
             return x
 
+INFER_Q_CHUNK = 16384  # query vertices per cross-attention chunk at inference
+
+
 class ResidualCrossAttn(nn.Module):
     def __init__(self, feat_dim: int, num_heads: int):
         super().__init__()
@@ -418,11 +421,16 @@ class UniRigSkin(ModelSpec):
         # (B, J + seq_len, feat_dim)
         latents = torch.cat([bone_feat, global_latents], dim=1)
         # (B, N, feat_dim)
+        # Inference: run the mesh->bone cross-attention over vertex chunks. Each query vertex
+        # attends to the same (bone + global) latents and the block's norms/FFN are per-token,
+        # so chunking is exact. Unchunked, the dense score tensor (B, heads, N, S) OOMed a 20 GB
+        # A4500 at N = 118k (Trellis horse) and 196k (rabbit) vertices.
         for block in self.mesh_bone_attn:
-            mesh_feat = block(
-                q=mesh_feat,
-                kv=latents,
-            )
+            if self.training or N <= INFER_Q_CHUNK:
+                mesh_feat = block(q=mesh_feat, kv=latents)
+            else:
+                mesh_feat = torch.cat([block(q=mesh_feat[:, s:s + INFER_Q_CHUNK], kv=latents)
+                                       for s in range(0, N, INFER_Q_CHUNK)], dim=1)
 
         # trans to (B, num_heads, J, feat_dim)
         bone_feat = self.kmesh(bone_feat).view(B, J, self.num_heads, self.feat_dim).transpose(1, 2)
